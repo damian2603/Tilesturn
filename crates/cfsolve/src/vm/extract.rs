@@ -7,10 +7,10 @@ use std::ptr;
 use anyhow::{Context, Result, bail, ensure};
 use oxc::ast::AstKind;
 use oxc::ast::ast::{
-    Argument as CallArgument, AssignmentExpression, AssignmentTarget, BindingIdentifier,
-    BindingPattern, CallExpression, Class, ClassElement, Expression, FormalParameters, Function,
-    FunctionBody, MemberExpression, MethodDefinitionKind, Statement, SwitchStatement,
-    VariableDeclarator,
+    Argument as CallArgument, ArrowFunctionBody, AssignmentExpression, AssignmentTarget,
+    BindingIdentifier, BindingPattern, CallExpression, Class, ClassElement, Expression,
+    FormalParameters, Function, FunctionBody, MemberExpression, MethodDefinitionKind, Statement,
+    SwitchStatement, VariableDeclarator,
 };
 use oxc::ast_visit::{Visit, walk};
 use oxc::semantic::{ScopeFlags, SymbolId};
@@ -80,10 +80,29 @@ fn function_of_symbol<'a>(script: Script<'a>, symbol: SymbolId) -> Option<&'a Fu
     let node_id = script.scoping.symbol_declaration(symbol);
     match script.nodes.kind(node_id) {
         AstKind::Function(func) => Some(func),
+        AstKind::VariableDeclarator(decl) => match decl.init.as_ref()? {
+            Expression::FunctionExpression(func) => Some(&**func),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn function_body_of_symbol<'a>(
+    script: Script<'a>,
+    symbol: SymbolId,
+) -> Option<&'a FunctionBody<'a>> {
+    let node_id = script.scoping.symbol_declaration(symbol);
+    match script.nodes.kind(node_id) {
+        AstKind::Function(func) => func.body.as_deref(),
         AstKind::VariableDeclarator(decl) => {
             let init = decl.init.as_ref()?;
             match init {
-                Expression::FunctionExpression(func) => Some(&**func),
+                Expression::FunctionExpression(func) => func.body.as_deref(),
+                Expression::ArrowFunctionExpression(arrow) => match &arrow.body {
+                    ArrowFunctionBody::FunctionBody(body) => Some(&**body),
+                    ArrowFunctionBody::Expression(_) => None,
+                },
                 _ => None,
             }
         }
@@ -634,7 +653,7 @@ impl<'ast> Runner<'ast> {
             return None;
         };
         Some(Self {
-            name: ast::member_str(target)?,
+            name: ast::member_str(target).unwrap_or("__runner__"),
             run: script.symbol(run)?,
             class: script.symbol(class)?,
             pc: pc.value,
@@ -773,31 +792,6 @@ impl<'a> Visit<'a> for DelegateFinder<'a> {
     }
 }
 
-/// Resolves an identifier symbol to its function declaration/expression and body.
-fn function_body_of_symbol<'a>(
-    script: Script<'a>,
-    symbol: SymbolId,
-) -> Option<(&'a Function<'a>, &'a FunctionBody<'a>)> {
-    let node_id = script.scoping.symbol_declaration(symbol);
-    match script.nodes.kind(node_id) {
-        AstKind::Function(func) => {
-            let body = func.body.as_deref()?;
-            Some((func, body))
-        }
-        AstKind::VariableDeclarator(decl) => {
-            let init = decl.init.as_ref()?;
-            match init {
-                Expression::FunctionExpression(func) => {
-                    let body = func.body.as_deref()?;
-                    Some((&**func, body))
-                }
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
 /// Resolves the right-hand side of a runner assignment to a function body.
 fn resolve_function_body<'a>(
     script: Script<'a>,
@@ -805,10 +799,13 @@ fn resolve_function_body<'a>(
 ) -> Option<&'a FunctionBody<'a>> {
     match expression {
         Expression::FunctionExpression(func) => func.body.as_deref(),
-        Expression::ArrowFunctionExpression(arrow) => Some(&arrow.body),
+        Expression::ArrowFunctionExpression(arrow) => match &arrow.body {
+            ArrowFunctionBody::FunctionBody(body) => Some(&**body),
+            ArrowFunctionBody::Expression(_) => None,
+        },
         Expression::Identifier(ident) => {
             let symbol = script.symbol(ident)?;
-            function_body_of_symbol(script, symbol).map(|(_, body)| body)
+            function_body_of_symbol(script, symbol)
         }
         Expression::ParenthesizedExpression(paren) => {
             resolve_function_body(script, &paren.expression)
@@ -863,7 +860,7 @@ fn analyze_function_body<'a>(
     };
     delegates.visit_function_body(body);
     for symbol in delegates.candidates {
-        if let Some((_, delegate_body)) = function_body_of_symbol(script, symbol)
+        if let Some(delegate_body) = function_body_of_symbol(script, symbol)
             && !ptr::eq(delegate_body, body)
             && let Some(found) = analyze_function_body(script, delegate_body, depth - 1, visited)
         {

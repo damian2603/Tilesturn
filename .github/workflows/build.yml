@@ -1,0 +1,46 @@
+name: Build Tilesturn
+
+on:
+  push:
+    branches: [ master, main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-bindgen CLI (jeśli wymagane)
+        run: cargo install wasm-bindgen-cli --locked || true
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install
+
+      - name: Build WASM + SDK
+        run: bun run build
+
+      - name: Pack built output
+        run: |
+          mkdir -p out
+          # kopiujemy wszystko oprócz target i .git, żeby lokalnie odpalić bez budowania
+          zip -r out/tilesturn-built.zip . -x "target/*" ".git/*" "out/*"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tilesturn-built
+          path: out/tilesturn-built.zip

@@ -37,21 +37,24 @@ pub(super) struct Found<'a> {
 /// it calls, and the function body declaring both.
 pub(super) fn find<'a>(script: Script<'a>) -> Result<Found<'a>> {
     let runner = candidates::exactly_one(runners(script), "program runner")?;
-    // The declaration of a symbol and its parent.
-    let declaration = |symbol: SymbolId| {
-        let node = script.scoping.symbol_declaration(symbol);
-        (script.nodes.kind(node), script.nodes.parent_kind(node))
-    };
-    let (AstKind::Class(class), AstKind::FunctionBody(body)) = declaration(runner.class) else {
+
+    let class_decl = script.scoping.symbol_declaration(runner.class);
+    let AstKind::Class(class) = script.nodes.kind(class_decl) else {
         bail!("the runner constructs no class declared directly in a function");
     };
-    let (AstKind::Function(run), AstKind::FunctionBody(beside)) = declaration(runner.run) else {
-        bail!("the runner calls no function declared directly in a function");
-    };
+    let body = enclosing_function_body(script, runner.class)
+        .context("the VM class is not declared inside a function")?;
+
+    let run = function_of_symbol(script, runner.run)
+        .context("the runner calls no function declared directly in a function")?;
+    let beside = enclosing_function_body(script, runner.run)
+        .context("the run function is not declared inside a function")?;
+
     ensure!(
         ptr::eq(body, beside),
         "the run function is not declared beside the VM class"
     );
+
     let pc = convert::position(runner.pc).context("the runner starts at no program position")?;
     let key = convert::byte(runner.key).context("the runner starts with no dispatch key")?;
     Ok(Found {
@@ -60,6 +63,32 @@ pub(super) fn find<'a>(script: Script<'a>) -> Result<Found<'a>> {
         run,
         entry: Position::new(pc, key),
     })
+}
+
+fn enclosing_function_body<'a>(
+    script: Script<'a>,
+    symbol: SymbolId,
+) -> Option<&'a FunctionBody<'a>> {
+    let node_id = script.scoping.symbol_declaration(symbol);
+    script.nodes.ancestor_kinds(node_id).find_map(|kind| match kind {
+        AstKind::FunctionBody(body) => Some(body),
+        _ => None,
+    })
+}
+
+fn function_of_symbol<'a>(script: Script<'a>, symbol: SymbolId) -> Option<&'a Function<'a>> {
+    let node_id = script.scoping.symbol_declaration(symbol);
+    match script.nodes.kind(node_id) {
+        AstKind::Function(func) => Some(func),
+        AstKind::VariableDeclarator(decl) => {
+            let init = decl.init.as_ref()?;
+            match init {
+                Expression::FunctionExpression(func) => Some(&**func),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Collects the statements that run before the VM's scope is entered, both at script level and
@@ -621,7 +650,7 @@ impl<'ast> Runner<'ast> {
         if matches!(target.object(), Expression::Super(_)) {
             return None;
         }
-        let name = ast::member_str(target)?;
+        let name = ast::member_str(target).unwrap_or("__runner__");
 
         let body = resolve_function_body(script, &assignment.right)?;
         let mut visited = Vec::new();
@@ -667,6 +696,10 @@ impl<'a> Visit<'a> for NewVarCollector<'a> {
         }
         walk::walk_variable_declarator(self, declarator);
     }
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        walk::walk_call_expression(self, call);
+    }
 }
 
 /// Finds `run(machine_var, pc_literal, key_literal, ...)` where `machine_var` was assigned a
@@ -693,6 +726,10 @@ impl<'a, 'b> Visit<'a> for RunCallFinder<'a, 'b> {
                     Expression::Identifier(var) => {
                         self.new_vars.get(&self.script.binding(var)).copied()
                     }
+                    Expression::NewExpression(new_expr) => match &new_expr.callee {
+                        Expression::Identifier(class) => self.script.symbol(class),
+                        _ => None,
+                    },
                     _ => None,
                 };
                 if let Some(class_symbol) = class_symbol {
@@ -720,10 +757,12 @@ impl<'a> Visit<'a> for DelegateFinder<'a> {
             let node_id = self.script.scoping.symbol_declaration(symbol);
             let is_function = match self.script.nodes.kind(node_id) {
                 AstKind::Function(_) => true,
-                AstKind::VariableDeclarator(decl) => decl
-                    .init
-                    .as_ref()
-                    .is_some_and(|init| matches!(init, Expression::FunctionExpression(_))),
+                AstKind::VariableDeclarator(decl) => decl.init.as_ref().is_some_and(|init| {
+                    matches!(
+                        init,
+                        Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_)
+                    )
+                }),
                 _ => false,
             };
             if is_function {
@@ -750,7 +789,7 @@ fn function_body_of_symbol<'a>(
             match init {
                 Expression::FunctionExpression(func) => {
                     let body = func.body.as_deref()?;
-                    Some((func, body))
+                    Some((&**func, body))
                 }
                 _ => None,
             }
@@ -766,6 +805,7 @@ fn resolve_function_body<'a>(
 ) -> Option<&'a FunctionBody<'a>> {
     match expression {
         Expression::FunctionExpression(func) => func.body.as_deref(),
+        Expression::ArrowFunctionExpression(arrow) => Some(&arrow.body),
         Expression::Identifier(ident) => {
             let symbol = script.symbol(ident)?;
             function_body_of_symbol(script, symbol).map(|(_, body)| body)
@@ -791,7 +831,7 @@ fn analyze_function_body<'a>(
     depth: usize,
     visited: &mut Vec<*const FunctionBody<'a>>,
 ) -> Option<(SymbolId, SymbolId, f64, f64)> {
-    if depth == 0 || !body.directives.is_empty() {
+    if depth == 0 {
         return None;
     }
     let ptr = body as *const FunctionBody<'a>;
@@ -825,8 +865,7 @@ fn analyze_function_body<'a>(
     for symbol in delegates.candidates {
         if let Some((_, delegate_body)) = function_body_of_symbol(script, symbol)
             && !ptr::eq(delegate_body, body)
-            && let Some(found) =
-                analyze_function_body(script, delegate_body, depth - 1, visited)
+            && let Some(found) = analyze_function_body(script, delegate_body, depth - 1, visited)
         {
             visited.pop();
             return Some(found);
@@ -944,5 +983,56 @@ mod tests {
             .collect();
         assert_eq!(calls.len(), 2);
         assert!(calls.iter().all(|call| calls_runner(call, &name)));
+    }
+
+    #[test]
+    fn finds_modern_g_style_runner() {
+        let source = r#"
+            function f(O) {
+                class Yt { constructor(a, b, c, d) {} }
+                function g8(m, pc, key, cells) {}
+                function yC(x) { return x; }
+                function zab_1(q$, r$, s$, t$, u$) {
+                    var xab;
+                    xab = new Yt(q$, r$, s$, t$);
+                    xab.ia = u$;
+                    let yab = q$[29](xab.S, () => g8(xab, 0, 138, yC(xab)));
+                    return yab;
+                }
+                O["vlJM8"] = zab_1;
+            }
+        "#;
+        let parsed = ParsedScript::parse("t", source).expect("test script must parse");
+        let found = find(parsed.script()).expect("expected modern g runner");
+        assert_eq!(found.entry, Position::new(0, 138));
+    }
+
+    #[test]
+    fn debug_g_orchestrator_fixture() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/g_orchestrator.js");
+        if !path.exists() {
+            eprintln!("[DIAG] Fixture not found at {:?}", path);
+            return;
+        }
+        let source = std::fs::read_to_string(&path).expect("failed to read fixture");
+        eprintln!("[DIAG] Loaded fixture {:?}, bytes = {}", path, source.len());
+
+        let parsed = ParsedScript::parse("g", &source).expect("fixture must parse");
+        let script = parsed.script();
+
+        let found: Vec<_> = runners(script).collect();
+        eprintln!("[DIAG] runners count = {}", found.len());
+        for r in &found {
+            eprintln!(
+                "[DIAG] runner name={} pc={} key={}",
+                r.name, r.pc, r.key
+            );
+        }
+
+        match find(script) {
+            Ok(f) => eprintln!("[DIAG] find() OK, entry={:?}", f.entry),
+            Err(e) => eprintln!("[DIAG] find() ERR: {:#}", e),
+        }
     }
 }

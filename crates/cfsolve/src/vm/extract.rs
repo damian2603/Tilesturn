@@ -101,7 +101,7 @@ fn function_body_of_symbol<'a>(
                 Expression::FunctionExpression(func) => func.body.as_deref(),
                 Expression::ArrowFunctionExpression(arrow) => match &arrow.body {
                     ArrowFunctionBody::FunctionBody(body) => Some(&**body),
-                    ArrowFunctionBody::Expression(_) => None,
+                    _ => None,
                 },
                 _ => None,
             }
@@ -801,7 +801,7 @@ fn resolve_function_body<'a>(
         Expression::FunctionExpression(func) => func.body.as_deref(),
         Expression::ArrowFunctionExpression(arrow) => match &arrow.body {
             ArrowFunctionBody::FunctionBody(body) => Some(&**body),
-            ArrowFunctionBody::Expression(_) => None,
+            _ => None,
         },
         Expression::Identifier(ident) => {
             let symbol = script.symbol(ident)?;

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en" data-fixture="turnstile-expired">
+<head>
+  <meta charset="utf-8">
+  <title>Offline Turnstile expired fixture</title>
+  <script>window.__TURNSTILE_FIXTURE__ = { mode: "expired" };</script>
+  <script src="./mock-api.js"></script>
+</head>
+<body>
+  <div id="widget"></div>
+  <script>
+    window.__fixtureWidgetId = window.turnstile.render(
+      document.getElementById("widget"),
+      {
+        sitekey: "fixture-sitekey-not-valid",
+        "expired-callback": function () {
+          window.__fixtureExpired = true;
+        }
+      }
+    );
+  </script>
+</body>
+</html>

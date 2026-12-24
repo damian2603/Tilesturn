@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en" data-fixture="turnstile-interactive">
+<head>
+  <meta charset="utf-8">
+  <title>Offline Turnstile interactive fixture</title>
+  <script>window.__TURNSTILE_FIXTURE__ = { mode: "interactive" };</script>
+  <script src="./mock-api.js"></script>
+</head>
+<body>
+  <div id="widget"></div>
+  <script>
+    window.__fixtureWidgetId = window.turnstile.render(
+      document.getElementById("widget"),
+      {
+        sitekey: "fixture-sitekey-not-valid",
+        callback: function (value) {
+          window.__fixtureCallbackToken = value;
+        },
+        "before-interactive-callback": function () {
+          window.__fixtureInteractive = true;
+        },
+        "after-interactive-callback": function () {
+          window.__fixtureAfterInteractive = true;
+        }
+      }
+    );
+  </script>
+</body>
+</html>

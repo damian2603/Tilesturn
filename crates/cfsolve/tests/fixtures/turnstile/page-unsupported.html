@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en" data-fixture="turnstile-unsupported-callback">
+<head>
+  <meta charset="utf-8">
+  <title>Offline Turnstile unsupported-callback fixture</title>
+  <script>window.__TURNSTILE_FIXTURE__ = { mode: "unsupported" };</script>
+  <script src="./mock-api.js"></script>
+</head>
+<body>
+  <div id="widget"></div>
+  <script>
+    window.__fixtureWidgetId = window.turnstile.render(
+      document.getElementById("widget"),
+      {
+        sitekey: "fixture-sitekey-not-valid",
+        "unsupported-callback": function () {
+          window.__fixtureUnsupported = true;
+        }
+      }
+    );
+  </script>
+</body>
+</html>

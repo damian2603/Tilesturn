@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en" data-fixture="turnstile-timeout">
+<head>
+  <meta charset="utf-8">
+  <title>Offline Turnstile timeout fixture</title>
+  <script>window.__TURNSTILE_FIXTURE__ = { mode: "timeout" };</script>
+  <script src="./mock-api.js"></script>
+</head>
+<body>
+  <div id="widget"></div>
+  <script>
+    window.__fixtureWidgetId = window.turnstile.render(
+      document.getElementById("widget"),
+      {
+        sitekey: "fixture-sitekey-not-valid",
+        "timeout-callback": function () {
+          window.__fixtureTimedOut = true;
+        }
+      }
+    );
+  </script>
+</body>
+</html>

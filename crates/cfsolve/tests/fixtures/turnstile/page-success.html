@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en" data-fixture="turnstile-page-success">
+<head>
+  <meta charset="utf-8">
+  <title>Offline Turnstile page-mode fixture</title>
+  <script>window.__TURNSTILE_FIXTURE__ = { mode: "success" };</script>
+  <script src="./mock-api.js"></script>
+</head>
+<body>
+  <form id="fixture-form">
+    <div id="widget"></div>
+    <button type="submit">Submit fixture</button>
+  </form>
+  <script>
+    window.__fixtureWidgetId = window.turnstile.render(
+      document.getElementById("widget"),
+      {
+        sitekey: "fixture-sitekey-not-valid",
+        callback: function (value) {
+          window.__fixtureCallbackToken = value;
+        }
+      }
+    );
+  </script>
+</body>
+</html>

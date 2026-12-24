@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en" data-fixture="turnstile-error">
+<head>
+  <meta charset="utf-8">
+  <title>Offline Turnstile error fixture</title>
+  <script>window.__TURNSTILE_FIXTURE__ = { mode: "error" };</script>
+  <script src="./mock-api.js"></script>
+</head>
+<body>
+  <div id="widget"></div>
+  <script>
+    window.__fixtureWidgetId = window.turnstile.render(
+      document.getElementById("widget"),
+      {
+        sitekey: "fixture-sitekey-not-valid",
+        "error-callback": function (error) {
+          window.__fixtureError = String(error);
+        }
+      }
+    );
+  </script>
+</body>
+</html>

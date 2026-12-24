@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en" data-fixture="turnstile-sitekey-success">
+<head>
+  <meta charset="utf-8">
+  <title>Offline Turnstile sitekey fixture</title>
+  <script>window.__TURNSTILE_FIXTURE__ = { mode: "success" };</script>
+  <script src="./mock-api.js"></script>
+</head>
+<body>
+  <main>
+    <div id="cf-turnstile-container"></div>
+    <div id="cf-turnstile-sink" hidden></div>
+  </main>
+  <script>
+    window.__fixtureWidgetId = window.turnstile.render(
+      document.getElementById("cf-turnstile-container"),
+      {
+        sitekey: "fixture-sitekey-not-valid",
+        action: "fixture",
+        callback: function (value) {
+          document.getElementById("cf-turnstile-sink").textContent = value;
+        }
+      }
+    );
+  </script>
+</body>
+</html>

@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "kind": "offline-turnstile-widget-fixtures",
+  "network": "none",
+  "token": "0.TEST_FIXTURE_ONLY.NOT_A_REAL_TOKEN",
+  "sitekey": "fixture-sitekey-not-valid",
+  "cases": [
+    {
+      "id": "sitekey-success",
+      "file": "sitekey-success.html",
+      "mode": "success",
+      "expected": ["callback", "cf-turnstile-response"]
+    },
+    {
+      "id": "page-success",
+      "file": "page-success.html",
+      "mode": "success",
+      "expected": ["callback", "cf-turnstile-response"]
+    },
+    {
+      "id": "interactive",
+      "file": "page-interactive.html",
+      "mode": "interactive",
+      "expected": ["before-interactive-callback", "manual-complete", "callback"]
+    },
+    {
+      "id": "error",
+      "file": "page-error.html",
+      "mode": "error",
+      "expected": ["error-callback:fixture_error"]
+    },
+    {
+      "id": "expired",
+      "file": "page-expired.html",
+      "mode": "expired",
+      "expected": ["expired-callback"]
+    },
+    {
+      "id": "unsupported-callback",
+      "file": "page-unsupported.html",
+      "mode": "unsupported",
+      "expected": ["unsupported-callback"]
+    },
+    {
+      "id": "timeout",
+      "file": "page-timeout.html",
+      "mode": "timeout",
+      "expected": ["timeout-callback"]
+    }
+  ]
+}

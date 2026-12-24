@@ -9,8 +9,8 @@ use oxc::ast::AstKind;
 use oxc::ast::ast::{
     Argument as CallArgument, AssignmentExpression, AssignmentTarget, BindingIdentifier,
     BindingPattern, CallExpression, Class, ClassElement, Expression, FormalParameters, Function,
-    FunctionBody, IdentifierReference, MemberExpression, MethodDefinitionKind, Statement,
-    SwitchStatement,
+    FunctionBody, MemberExpression, MethodDefinitionKind, Statement, SwitchStatement,
+    VariableDeclarator,
 };
 use oxc::ast_visit::{Visit, walk};
 use oxc::semantic::{ScopeFlags, SymbolId};
@@ -37,18 +37,15 @@ pub(super) struct Found<'a> {
 /// it calls, and the function body declaring both.
 pub(super) fn find<'a>(script: Script<'a>) -> Result<Found<'a>> {
     let runner = candidates::exactly_one(runners(script), "program runner")?;
-    // The declaration of `reference` and its parent.
-    let declaration = |reference: &IdentifierReference<'_>| {
-        let symbol = script
-            .symbol(reference)
-            .with_context(|| format!("the runner's {} is global", reference.name))?;
+    // The declaration of a symbol and its parent.
+    let declaration = |symbol: SymbolId| {
         let node = script.scoping.symbol_declaration(symbol);
-        anyhow::Ok((script.nodes.kind(node), script.nodes.parent_kind(node)))
+        (script.nodes.kind(node), script.nodes.parent_kind(node))
     };
-    let (AstKind::Class(class), AstKind::FunctionBody(body)) = declaration(runner.class)? else {
+    let (AstKind::Class(class), AstKind::FunctionBody(body)) = declaration(runner.class) else {
         bail!("the runner constructs no class declared directly in a function");
     };
-    let (AstKind::Function(run), AstKind::FunctionBody(beside)) = declaration(runner.run)? else {
+    let (AstKind::Function(run), AstKind::FunctionBody(beside)) = declaration(runner.run) else {
         bail!("the runner calls no function declared directly in a function");
     };
     ensure!(
@@ -553,14 +550,16 @@ fn first_switch<'a>(statement: &'a Statement<'a>) -> Option<&'a SwitchStatement<
 }
 
 /// The program runner, installed by
-/// `<global>.<name> = function(p) { return <run>(new <Class>(p), pc, key, []); }`.
+/// `<global>.<name> = function(p) { return <run>(new <Class>(p), pc, key, []); }`,
+/// or, in newer orchestrators, by assigning/resolving a helper that constructs the machine and
+/// calls the run function with numeric entry position and dispatch key.
 struct Runner<'ast> {
     /// The global property the runner is installed under. The name is random.
     name: &'ast str,
-    /// The run function.
-    run: &'ast IdentifierReference<'ast>,
-    /// The VM class.
-    class: &'ast IdentifierReference<'ast>,
+    /// The run function symbol.
+    run: SymbolId,
+    /// The VM class symbol.
+    class: SymbolId,
     /// Initial program counter from the source.
     pc: f64,
     /// Initial dispatch key from the source.
@@ -568,7 +567,10 @@ struct Runner<'ast> {
 }
 
 impl<'ast> Runner<'ast> {
-    fn installed_by(assignment: &'ast AssignmentExpression<'ast>) -> Option<Self> {
+    fn installed_by_simple(
+        script: Script<'ast>,
+        assignment: &'ast AssignmentExpression<'ast>,
+    ) -> Option<Self> {
         let target = assignment.left.as_member_expression()?;
         if matches!(target.object(), Expression::Super(_)) {
             return None;
@@ -604,18 +606,244 @@ impl<'ast> Runner<'ast> {
         };
         Some(Self {
             name: ast::member_str(target)?,
-            run,
-            class,
+            run: script.symbol(run)?,
+            class: script.symbol(class)?,
             pc: pc.value,
             key: key.value,
         })
     }
+
+    fn installed_by_modern(
+        script: Script<'ast>,
+        assignment: &'ast AssignmentExpression<'ast>,
+    ) -> Option<Self> {
+        let target = assignment.left.as_member_expression()?;
+        if matches!(target.object(), Expression::Super(_)) {
+            return None;
+        }
+        let name = ast::member_str(target)?;
+
+        let body = resolve_function_body(script, &assignment.right)?;
+        let mut visited = Vec::new();
+        let (class, run, pc, key) = analyze_function_body(script, body, 3, &mut visited)?;
+        Some(Self {
+            name,
+            run,
+            class,
+            pc,
+            key,
+        })
+    }
+}
+
+/// Collects local variables assigned `new Class(...)` so a later `run(var, pc, key, ...)` call
+/// can be tied back to the class.
+struct NewVarCollector<'a> {
+    script: Script<'a>,
+    vars: HashMap<Binding<'a>, SymbolId>,
+}
+
+impl<'a> Visit<'a> for NewVarCollector<'a> {
+    fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
+        if let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left
+            && let Expression::NewExpression(new_expr) = &assignment.right
+            && let Expression::Identifier(class) = &new_expr.callee
+            && let Some(class_symbol) = self.script.symbol(class)
+        {
+            self.vars.insert(self.script.binding(name), class_symbol);
+        }
+        walk::walk_assignment_expression(self, assignment);
+    }
+
+    fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+        if let Some(init) = &declarator.init
+            && let Expression::NewExpression(new_expr) = init
+            && let Expression::Identifier(class) = &new_expr.callee
+            && let Some(class_symbol) = self.script.symbol(class)
+            && let BindingPattern::BindingIdentifier(name) = &declarator.id
+        {
+            self.vars
+                .insert(Binding::Symbol(name.symbol_id()), class_symbol);
+        }
+        walk::walk_variable_declarator(self, declarator);
+    }
+}
+
+/// Finds `run(machine_var, pc_literal, key_literal, ...)` where `machine_var` was assigned a
+/// `NewExpression`.
+struct RunCallFinder<'a, 'b> {
+    script: Script<'a>,
+    new_vars: &'b HashMap<Binding<'a>, SymbolId>,
+    found: Option<(SymbolId, SymbolId, f64, f64)>,
+}
+
+impl<'a, 'b> Visit<'a> for RunCallFinder<'a, 'b> {
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if self.found.is_none()
+            && call.arguments.len() == 4
+            && let Expression::Identifier(run) = call.callee.without_parentheses()
+            && let Some(run_symbol) = self.script.symbol(run)
+        {
+            let arg0 = ast::argument_expression(&call.arguments[0]);
+            let arg1 = ast::argument_expression(&call.arguments[1]);
+            let arg2 = ast::argument_expression(&call.arguments[2]);
+            if let (Expression::NumericLiteral(pc), Expression::NumericLiteral(key)) = (arg1, arg2)
+            {
+                let class_symbol = match arg0 {
+                    Expression::Identifier(var) => {
+                        self.new_vars.get(&self.script.binding(var)).copied()
+                    }
+                    _ => None,
+                };
+                if let Some(class_symbol) = class_symbol {
+                    self.found = Some((class_symbol, run_symbol, pc.value, key.value));
+                }
+            }
+        }
+        walk::walk_call_expression(self, call);
+    }
+}
+
+/// Finds local functions called by a wrapper so the actual machine construction/run call inside
+/// the helper can be analyzed.
+struct DelegateFinder<'a> {
+    script: Script<'a>,
+    candidates: Vec<SymbolId>,
+}
+
+impl<'a> Visit<'a> for DelegateFinder<'a> {
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if let Expression::Identifier(callee) = call.callee.without_parentheses()
+            && let Some(symbol) = self.script.symbol(callee)
+            && !self.candidates.contains(&symbol)
+        {
+            let node_id = self.script.scoping.symbol_declaration(symbol);
+            let is_function = match self.script.nodes.kind(node_id) {
+                AstKind::Function(_) => true,
+                AstKind::VariableDeclarator(decl) => decl
+                    .init
+                    .as_ref()
+                    .is_some_and(|init| matches!(init, Expression::FunctionExpression(_))),
+                _ => false,
+            };
+            if is_function {
+                self.candidates.push(symbol);
+            }
+        }
+        walk::walk_call_expression(self, call);
+    }
+}
+
+/// Resolves an identifier symbol to its function declaration/expression and body.
+fn function_body_of_symbol<'a>(
+    script: Script<'a>,
+    symbol: SymbolId,
+) -> Option<(&'a Function<'a>, &'a FunctionBody<'a>)> {
+    let node_id = script.scoping.symbol_declaration(symbol);
+    match script.nodes.kind(node_id) {
+        AstKind::Function(func) => {
+            let body = func.body.as_deref()?;
+            Some((func, body))
+        }
+        AstKind::VariableDeclarator(decl) => {
+            let init = decl.init.as_ref()?;
+            match init {
+                Expression::FunctionExpression(func) => {
+                    let body = func.body.as_deref()?;
+                    Some((func, body))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Resolves the right-hand side of a runner assignment to a function body.
+fn resolve_function_body<'a>(
+    script: Script<'a>,
+    expression: &'a Expression<'a>,
+) -> Option<&'a FunctionBody<'a>> {
+    match expression {
+        Expression::FunctionExpression(func) => func.body.as_deref(),
+        Expression::Identifier(ident) => {
+            let symbol = script.symbol(ident)?;
+            function_body_of_symbol(script, symbol).map(|(_, body)| body)
+        }
+        Expression::ParenthesizedExpression(paren) => {
+            resolve_function_body(script, &paren.expression)
+        }
+        Expression::CallExpression(call) => {
+            let member = call.callee.as_member_expression()?;
+            if matches!(ast::member_str(member)?, "bind" | "call" | "apply") {
+                return resolve_function_body(script, member.object());
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Analyzes a runner helper body, following delegated helpers up to a small depth.
+fn analyze_function_body<'a>(
+    script: Script<'a>,
+    body: &'a FunctionBody<'a>,
+    depth: usize,
+    visited: &mut Vec<*const FunctionBody<'a>>,
+) -> Option<(SymbolId, SymbolId, f64, f64)> {
+    if depth == 0 || !body.directives.is_empty() {
+        return None;
+    }
+    let ptr = body as *const FunctionBody<'a>;
+    if visited.contains(&ptr) {
+        return None;
+    }
+    visited.push(ptr);
+
+    let mut collector = NewVarCollector {
+        script,
+        vars: HashMap::default(),
+    };
+    collector.visit_function_body(body);
+
+    let mut finder = RunCallFinder {
+        script,
+        new_vars: &collector.vars,
+        found: None,
+    };
+    finder.visit_function_body(body);
+    if let Some(found) = finder.found {
+        visited.pop();
+        return Some(found);
+    }
+
+    let mut delegates = DelegateFinder {
+        script,
+        candidates: Vec::new(),
+    };
+    delegates.visit_function_body(body);
+    for symbol in delegates.candidates {
+        if let Some((_, delegate_body)) = function_body_of_symbol(script, symbol)
+            && !ptr::eq(delegate_body, body)
+            && let Some(found) =
+                analyze_function_body(script, delegate_body, depth - 1, visited)
+        {
+            visited.pop();
+            return Some(found);
+        }
+    }
+
+    visited.pop();
+    None
 }
 
 /// Every program runner the script installs.
 fn runners<'a>(script: Script<'a>) -> impl Iterator<Item = Runner<'a>> {
-    script.nodes.iter().filter_map(|node| match node.kind() {
-        AstKind::AssignmentExpression(assignment) => Runner::installed_by(assignment),
+    script.nodes.iter().filter_map(move |node| match node.kind() {
+        AstKind::AssignmentExpression(assignment) => {
+            Runner::installed_by_simple(script, assignment)
+                .or_else(|| Runner::installed_by_modern(script, assignment))
+        }
         _ => None,
     })
 }
